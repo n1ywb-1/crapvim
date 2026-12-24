@@ -22,6 +22,8 @@ curl -fsS http://127.0.0.1:8080/v1/models
 - `<leader>ac`: toggle chat
 - `<leader>ai`: inline edit
 - `<leader>aa`: open action palette
+- `<leader>am`: open async local next-action menu
+- `<leader>amc`: cancel async menu
 
 ## Ghost text
 

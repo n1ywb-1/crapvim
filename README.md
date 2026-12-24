@@ -9,6 +9,7 @@ server. It does not require a cloud API.
 - Blink.cmp for LSP, path, snippet, and buffer completion
 - Minuet FIM ghost text for local code completion
 - CodeCompanion chat, inline edit, command, and action interactions
+- Async `CrapvimMenu` next-action selection using `vim.ui.select`
 - Qwen4 Jinja system-message merging
 - Loopback-first defaults and environment overrides
 - Native diagnostics and spellcheck keymaps
@@ -34,11 +35,21 @@ export CRAPVIM_IKLLAMA_URL=http://127.0.0.1:8080
 export CRAPVIM_IKLLAMA_MODEL=qwen4-swift-iq4-xs
 ```
 
+The async `CrapvimMenu` command calls the existing local Crapsh planner.
+Set `CRAPSH_PY` to the installed public `crapsh.py` path before starting
+Neovim:
+
+```sh
+export CRAPSH_PY=/path/to/crapsh/crapsh.py
+```
+
 ## Shortcuts
 
 - `<leader>ac`: toggle AI chat
 - `<leader>ai`: run an inline edit
 - `<leader>aa`: open AI actions
+- `<leader>am`: open the async Crapsh next-action menu
+- `<leader>amc`: cancel the async menu
 - `<Tab>`: accept ghost text
 - `<C-l>`: accept one line
 - `<M-w>`: accept one word

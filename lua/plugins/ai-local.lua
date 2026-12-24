@@ -1,3 +1,156 @@
+local active_menu_job = nil
+local cancelled_menu_jobs = {}
+
+local function clear_menu_status()
+  vim.api.nvim_echo({ { "Crapvim menu: ready", "Normal" } }, false, {})
+end
+
+local function cancel_crapvim_menu()
+  if active_menu_job and active_menu_job > 0 then
+    cancelled_menu_jobs[active_menu_job] = true
+    vim.fn.jobstop(active_menu_job)
+  end
+  active_menu_job = nil
+  vim.api.nvim_echo({ { "Crapvim menu: cancelled", "WarningMsg" } }, false, {})
+end
+
+vim.api.nvim_create_user_command("CrapvimMenuCancel", cancel_crapvim_menu, {
+  desc = "Cancel the Crapvim async menu",
+})
+
+vim.api.nvim_create_user_command("CrapvimMenu", function()
+  if active_menu_job and active_menu_job > 0 then
+    vim.notify("Crapvim menu is already generating.", vim.log.levels.WARN)
+    return
+  end
+
+  local python = vim.env.CRAPVIM_PYTHON or "python3"
+  local client = vim.env.CRAPSH_PY
+  if not client or client == "" or vim.fn.filereadable(client) ~= 1 then
+    vim.notify(
+      "Set CRAPSH_PY to the local crapsh.py path.",
+      vim.log.levels.ERROR
+    )
+    return
+  end
+
+  local cwd = vim.fn.getcwd()
+  local git_status = table.concat(
+    vim.fn.systemlist({ "git", "-C", cwd, "status", "-s" }),
+    "\n"
+  )
+  vim.api.nvim_echo(
+    { { "Crapvim menu: generating...", "WarningMsg" } },
+    false,
+    {}
+  )
+
+  local stdout = {}
+  local stderr = {}
+  active_menu_job = vim.fn.jobstart({
+    python,
+    client,
+    "plan",
+    "--cwd",
+    cwd,
+    "--last-cmd",
+    "",
+    "--exit-code",
+    "0",
+    "--git-status",
+    git_status,
+    "--history",
+    "",
+    "--output-tail",
+    "",
+  }, {
+    stdout_buffered = true,
+    stderr_buffered = true,
+    on_stdout = function(_, data)
+      stdout = data or {}
+    end,
+    on_stderr = function(_, data)
+      stderr = data or {}
+    end,
+    on_exit = function(job_id, code)
+      if cancelled_menu_jobs[job_id] then
+        cancelled_menu_jobs[job_id] = nil
+        return
+      end
+      active_menu_job = nil
+      if code ~= 0 then
+        clear_menu_status()
+        vim.notify(
+          "Crapvim menu failed: "
+            .. table.concat(stderr, " "):gsub("%s+", " "),
+          vim.log.levels.ERROR
+        )
+        return
+      end
+
+      local ok, decoded = pcall(
+        vim.json.decode,
+        table.concat(stdout, "\n")
+      )
+      if not ok or type(decoded) ~= "table" then
+        clear_menu_status()
+        vim.notify("Crapvim menu returned invalid JSON.", vim.log.levels.ERROR)
+        return
+      end
+
+      local candidates = {}
+      for _, action in ipairs(decoded.actions or {}) do
+        local label = action.label
+        local command = action.cmd
+        if
+          type(label) == "string"
+          and type(command) == "string"
+          and label ~= ""
+          and command ~= ""
+          and not command:match("[\r\n]")
+          and #candidates < 4
+        then
+          candidates[#candidates + 1] = {
+            label = label,
+            cmd = command,
+          }
+        end
+      end
+
+      clear_menu_status()
+      if #candidates == 0 then
+        vim.notify("Crapvim menu returned no candidates.", vim.log.levels.WARN)
+        return
+      end
+
+      vim.ui.select(candidates, {
+        prompt = "Crapsh menu:",
+        format_item = function(candidate)
+          return candidate.label .. " :: " .. candidate.cmd
+        end,
+      }, function(choice)
+        if choice then
+          vim.api.nvim_put({ choice.cmd }, "c", true, true)
+        end
+      end)
+    end,
+  })
+  if active_menu_job <= 0 then
+    active_menu_job = nil
+    clear_menu_status()
+    vim.notify("Could not start Crapsh menu.", vim.log.levels.ERROR)
+  end
+end, {
+  desc = "Generate and select a local next-action command",
+})
+
+vim.keymap.set("n", "<leader>am", "<cmd>CrapvimMenu<cr>", {
+  desc = "Crapsh async next-action menu",
+})
+vim.keymap.set("n", "<leader>amc", "<cmd>CrapvimMenuCancel<cr>", {
+  desc = "Cancel Crapsh async next-action menu",
+})
+
 return {
   {
     "saghen/blink.cmp",

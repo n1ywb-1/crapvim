@@ -7,6 +7,7 @@ Crapvim provides one local ik_llama.cpp endpoint for:
 - Blink.cmp completion menus;
 - Minuet FIM virtual text;
 - CodeCompanion chat, inline edits, commands, and actions.
+- Optional `CrapvimMenu` async next-action selection.
 
 The default endpoint is loopback-only:
 

@@ -34,6 +34,19 @@ class TestCrapvimConfig(unittest.TestCase):
         self.assertNotIn("n1ywb-1@", text)
         self.assertNotIn("github.com/n1ywb-1/crapsh", text)
 
+    def test_public_configuration_has_async_selection_menu(self) -> None:
+        text = (
+            REPOSITORY_ROOT / "lua" / "plugins" / "ai-local.lua"
+        ).read_text(encoding="utf-8")
+        self.assertIn("CrapvimMenu", text)
+        self.assertIn("vim.ui.select", text)
+        self.assertIn("vim.fn.jobstart", text)
+        self.assertIn("vim.fn.jobstop", text)
+        self.assertIn("nvim_echo", text)
+        self.assertIn("nvim_put", text)
+        self.assertIn("cancelled_menu_jobs", text)
+        self.assertNotIn(":wait()", text)
+
 
 if __name__ == "__main__":
     unittest.main()
