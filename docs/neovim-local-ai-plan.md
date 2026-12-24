@@ -15,7 +15,7 @@ http://127.0.0.1:8080
 ```
 
 The default model is configurable and starts as
-`qwen4-swift-iq4-xs`.
+`qwen4-swift-iq4-xs`. Aion remains a separate text/summarization endpoint.
 
 ## Plugins
 
