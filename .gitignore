@@ -2,3 +2,4 @@
 *.swp
 *.swo
 .nvimlog
+__pycache__/

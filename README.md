@@ -10,6 +10,7 @@ server. It does not require a cloud API.
 - Minuet FIM ghost text for local code completion
 - CodeCompanion chat, inline edit, command, and action interactions
 - Async `CrapvimMenu` next-action selection using `vim.ui.select`
+- Private persistent Crapsh/CodeCompanion memory with workspace-scoped FTS
 - Qwen4 Jinja system-message merging
 - Loopback-first defaults and environment overrides
 - Native diagnostics and spellcheck keymaps
@@ -41,7 +42,22 @@ Neovim:
 
 ```sh
 export CRAPSH_PY=/path/to/crapsh/crapsh.py
+export CRAPSH_MEMORY=1
+export CRAPSH_MEMORY_DB=~/.local/state/crapsh/memory.sqlite3
 ```
+
+CodeCompanion chat, inline, and command requests receive a bounded set of
+relevant local-memory summaries. Completed turns and selected Crapvim menu
+actions write structured summaries through Crapsh. Minuet FIM, raw stream
+chunks, unselected menus, and full editor buffers are excluded.
+
+Memory is private and local. Search it explicitly with:
+
+```vim
+:CrapvimMemory incremental backup
+```
+
+Memory is disabled for Neovim by setting `CRAPSH_MEMORY=0`.
 
 ## Shortcuts
 
