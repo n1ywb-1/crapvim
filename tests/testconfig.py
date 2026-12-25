@@ -47,6 +47,15 @@ class TestCrapvimConfig(unittest.TestCase):
         self.assertIn("cancelled_menu_jobs", text)
         self.assertNotIn(":wait()", text)
 
+    def test_public_configuration_reports_memory_capture_failures(self) -> None:
+        text = (
+            REPOSITORY_ROOT / "lua" / "plugins" / "ai-local.lua"
+        ).read_text(encoding="utf-8")
+        self.assertIn("start_memory_capture", text)
+        self.assertIn("Crapvim memory capture failed", text)
+        self.assertIn("on_stderr", text)
+        self.assertIn("on_exit", text)
+
 
 if __name__ == "__main__":
     unittest.main()

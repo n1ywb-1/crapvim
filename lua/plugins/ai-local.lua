@@ -100,6 +100,35 @@ local function latest_role_text(messages, role)
   return ""
 end
 
+local function start_memory_capture(command, context_label)
+  local stderr = {}
+  local job_id = vim.fn.jobstart(command, {
+    stdout_buffered = true,
+    stderr_buffered = true,
+    on_stderr = function(_, data)
+      stderr = data or {}
+    end,
+    on_exit = function(_, code)
+      if code ~= 0 then
+        local detail = vim.trim(table.concat(stderr, " "):gsub("%s+", " "))
+        local suffix = detail ~= "" and (": " .. detail) or (" (exit " .. tostring(code) .. ")")
+        vim.schedule(function()
+          vim.notify(
+            "Crapvim memory capture failed (" .. context_label .. ")" .. suffix,
+            vim.log.levels.WARN
+          )
+        end)
+      end
+    end,
+  })
+  if job_id <= 0 then
+    vim.notify(
+      "Crapvim memory capture failed (" .. context_label .. "): could not start job.",
+      vim.log.levels.WARN
+    )
+  end
+end
+
 local function capture_chat_memory(chat, result)
   if not memory_enabled() then
     return
@@ -121,7 +150,7 @@ local function capture_chat_memory(chat, result)
     outcome = "cancelled"
   end
   local summary = "Crapvim request: " .. request .. " Outcome: " .. outcome
-  vim.fn.jobstart({
+  start_memory_capture({
     client[1],
     client[2],
     "memory",
@@ -146,10 +175,7 @@ local function capture_chat_memory(chat, result)
     tostring(chat.id or vim.fn.getpid()),
     "--model",
     vim.env.CRAPVIM_IKLLAMA_MODEL or "qwen4-swift-iq4-xs",
-  }, {
-    stdout_buffered = true,
-    stderr_buffered = true,
-  })
+  }, "chat")
 end
 
 local memory_callbacks = {
@@ -169,7 +195,7 @@ local function capture_menu_choice(choice)
   if not memory_enabled() or not client then
     return
   end
-  vim.fn.jobstart({
+  start_memory_capture({
     client[1],
     client[2],
     "memory",
@@ -194,10 +220,7 @@ local function capture_menu_choice(choice)
     "nvim-" .. tostring(vim.fn.getpid()),
     "--model",
     vim.env.CRAPVIM_IKLLAMA_MODEL or "qwen4-swift-iq4-xs",
-  }, {
-    stdout_buffered = true,
-    stderr_buffered = true,
-  })
+  }, "menu")
 end
 
 vim.api.nvim_create_user_command("CrapvimMemory", function(opts)
