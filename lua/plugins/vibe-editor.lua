@@ -1,0 +1,608 @@
+-- lua/plugins/vibe-editor.lua
+-- Two-pane hunk-streaming Vibe Editor for local ik_llama.cpp / Qwen4.
+
+local M = {}
+
+local ns_status = vim.api.nvim_create_namespace("crapvim_vibe_status")
+
+local EXT_TO_TARGET = {
+  md = "Markdown document",
+  markdown = "Markdown document",
+  py = "Python source code",
+  js = "JavaScript source code",
+  ts = "TypeScript source code",
+  lua = "Lua source code",
+  c = "C source code",
+  h = "C header file",
+  cpp = "C++ source code",
+  rs = "Rust source code",
+  sh = "POSIX shell script",
+  zsh = "Zsh script",
+  sql = "SQL script",
+  html = "HTML document",
+  json = "JSON document",
+  yaml = "YAML configuration",
+  yml = "YAML configuration",
+  toml = "TOML configuration",
+}
+
+local COMMENT_PREFIX_TO_TARGET = {
+  ["#"] = "Markdown document",
+  ["//"] = "source code",
+  ["--"] = "SQL script",
+  [";"] = "INI configuration",
+  ["<!--"] = "Markdown or HTML document",
+}
+
+local function endpoint_url()
+  local base = vim.env.CRAPVIM_IKLLAMA_URL or "http://127.0.0.1:8080"
+  return base:gsub("/+$", "") .. "/v1/chat/completions"
+end
+
+local function model_name()
+  return vim.env.CRAPSH_VIBE_MODEL
+    or vim.env.CRAPVIM_IKLLAMA_MODEL
+    or "qwen4-swift-iq4-xs"
+end
+
+local function hash_text(str)
+  if type(vim.fn.sha256) == "function" then
+    return vim.fn.sha256(str)
+  end
+  -- Fallback deterministic hash if sha256 is unavailable.
+  local h = 2166136261
+  for i = 1, #str do
+    h = bit.bxor(h, str:byte(i))
+    h = (h * 16777619) % 4294967296
+  end
+  return string.format("%08x:%d", h, #str)
+end
+
+local function infer_target_from_path(path)
+  if not path or path == "" then
+    return nil
+  end
+  local ext = path:match("%.([^.]+)$")
+  if not ext then
+    return nil
+  end
+  return EXT_TO_TARGET[ext:lower()] or (ext:upper() .. " artifact")
+end
+
+local function parse_directive_line(line)
+  local trimmed = vim.trim(line or "")
+  if trimmed == "" then
+    return nil
+  end
+  local prefix, target = trimmed:match("^(#%s*vibe:%s*)(.+)$")
+  if target then
+    return vim.trim(target), "#"
+  end
+  prefix, target = trimmed:match("^(//%s*vibe:%s*)(.+)$")
+  if target then
+    return vim.trim(target), "//"
+  end
+  prefix, target = trimmed:match("^(%-%-%s*vibe:%s*)(.+)$")
+  if target then
+    return vim.trim(target), "--"
+  end
+  prefix, target = trimmed:match("^(;%s*vibe:%s*)(.+)$")
+  if target then
+    return vim.trim(target), ";"
+  end
+  target = trimmed:match("^<!%-%-%s*vibe:%s*(.-)%s*%-%->$")
+  if target and target ~= "" then
+    return vim.trim(target), "<!--"
+  end
+  return nil
+end
+
+-- Splits left-pane lines into blank-line-delimited hunks.
+-- Returns directive_target, directive_prefix, hunks_list
+local function parse_outline(lines, fallback_target)
+  local directive_target = nil
+  local directive_prefix = "#"
+  local hunks = {}
+  local current = nil
+
+  local function flush()
+    if current and #current.lines > 0 then
+      local text = table.concat(current.lines, "\n")
+      current.text = text
+      current.hash = hash_text(text)
+      hunks[#hunks + 1] = current
+    end
+    current = nil
+  end
+
+  local seen_nonempty = false
+  for idx, line in ipairs(lines) do
+    local is_blank = vim.trim(line) == ""
+    if not seen_nonempty and not is_blank then
+      seen_nonempty = true
+      local target, prefix = parse_directive_line(line)
+      if target then
+        directive_target = target
+        directive_prefix = prefix
+        goto continue
+      end
+    end
+
+    if is_blank then
+      flush()
+    else
+      if not current then
+        current = {
+          start_line = idx,
+          lines = {},
+        }
+      end
+      current.lines[#current.lines + 1] = line
+    end
+    ::continue::
+  end
+  flush()
+
+  local target = directive_target or fallback_target
+  return target, directive_prefix, hunks
+end
+
+local function make_session(opts)
+  local session = {
+    target = opts.target,
+    output_path = opts.output_path,
+    debounce_ms = opts.debounce_ms or 650,
+    think_budget = tonumber(vim.env.CRAPSH_VIBE_THINK_TOKENS or "1024") or 1024,
+    max_tokens = tonumber(vim.env.CRAPSH_VIBE_MAX_TOKENS or "2048") or 2048,
+    timer = vim.uv.new_timer(),
+    slots = {}, -- keyed by hunk hash -> { hash, status, content, reasoning, job_id, rev, pinned }
+    order = {}, -- ordered list of hunk hashes from last parse
+    rev_counter = 0,
+    closed = false,
+  }
+
+  local left_buf = vim.api.nvim_create_buf(false, true)
+  local right_buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[left_buf].buftype = "nofile"
+  vim.bo[left_buf].bufhidden = "wipe"
+  vim.bo[left_buf].swapfile = false
+  vim.bo[left_buf].filetype = "markdown"
+
+  vim.bo[right_buf].buftype = "nofile"
+  vim.bo[right_buf].bufhidden = "wipe"
+  vim.bo[right_buf].swapfile = false
+  vim.bo[right_buf].modifiable = false
+
+  local seed_lines = opts.seed_lines
+  if not seed_lines or #seed_lines == 0 then
+    local target_label = session.target or "Markdown document"
+    seed_lines = {
+      "# vibe: " .. target_label,
+      "",
+      "Write first hunk of prose here.",
+    }
+  end
+  vim.api.nvim_buf_set_lines(left_buf, 0, -1, false, seed_lines)
+
+  vim.cmd("vsplit")
+  local left_win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(left_win, left_buf)
+
+  vim.cmd("botright vsplit")
+  local right_win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(right_win, right_buf)
+  vim.wo[right_win].wrap = true
+  vim.wo[right_win].number = false
+  vim.wo[right_win].relativenumber = false
+
+  session.left_buf = left_buf
+  session.right_buf = right_buf
+  session.left_win = left_win
+  session.right_win = right_win
+
+  return session
+end
+
+local function cancel_slot_job(slot)
+  if slot and slot.job_id and slot.job_id > 0 then
+    local jid = slot.job_id
+    slot.job_id = nil
+    pcall(vim.fn.jobstop, jid)
+  end
+end
+
+local function render_right_pane(session)
+  if session.closed or not vim.api.nvim_buf_is_valid(session.right_buf) then
+    return
+  end
+
+  local out_lines = {}
+  local status_marks = {}
+  local active_count = 0
+
+  for i, h in ipairs(session.order) do
+    local slot = session.slots[h]
+    if slot then
+      if slot.status == "translating" or slot.status == "waiting" then
+        active_count = active_count + 1
+      end
+      local start_row = #out_lines
+      local body = slot.content
+      if not body or body == "" then
+        body = (slot.status == "translating")
+            and ("/* thinking (" .. tostring(slot.reasoning_chars or 0) .. " chars)... */")
+          or ("/* [" .. slot.status .. "] */")
+      end
+      local split_body = vim.split(body, "\n", { plain = true })
+      for _, l in ipairs(split_body) do
+        out_lines[#out_lines + 1] = l
+      end
+      local badge = string.format(
+        "hunk %d [%s]%s",
+        i,
+        slot.status,
+        slot.pinned and " PINNED" or ""
+      )
+      status_marks[#status_marks + 1] = { row = start_row, text = badge }
+      if i < #session.order then
+        out_lines[#out_lines + 1] = ""
+      end
+    end
+  end
+
+  vim.bo[session.right_buf].modifiable = true
+  vim.api.nvim_buf_set_lines(session.right_buf, 0, -1, false, out_lines)
+  vim.bo[session.right_buf].modifiable = false
+
+  vim.api.nvim_buf_clear_namespace(session.right_buf, ns_status, 0, -1)
+  for _, m in ipairs(status_marks) do
+    if m.row < vim.api.nvim_buf_line_count(session.right_buf) then
+      vim.api.nvim_buf_set_extmark(session.right_buf, ns_status, m.row, 0, {
+        virt_text = { { m.text, "Comment" } },
+        virt_text_pos = "eol",
+      })
+    end
+  end
+
+  if vim.api.nvim_win_is_valid(session.right_win) then
+    local mode_label = active_count > 0
+        and ("Vibe Output (" .. tostring(active_count) .. " streaming)")
+      or "Vibe Output (idle)"
+    vim.wo[session.right_win].winbar = mode_label
+  end
+end
+
+local function start_hunk_stream(session, hunk, ledger)
+  if session.closed or not session.target or session.target == "" then
+    return
+  end
+
+  local slot = session.slots[hunk.hash]
+  if not slot then
+    slot = {
+      hash = hunk.hash,
+      status = "waiting",
+      content = "",
+      reasoning_chars = 0,
+      pinned = false,
+      rev = 0,
+    }
+    session.slots[hunk.hash] = slot
+  end
+
+  if slot.pinned then
+    return
+  end
+
+  cancel_slot_job(slot)
+  session.rev_counter = session.rev_counter + 1
+  local rev = session.rev_counter
+  slot.rev = rev
+  slot.status = "translating"
+  slot.content = ""
+  slot.reasoning_chars = 0
+
+  local payload = {
+    model = model_name(),
+    stream = true,
+    max_tokens = session.max_tokens,
+    -- Hint for runtimes that accept a reasoning/thinking budget; ignored if unsupported.
+    chat_template_kwargs = {
+      enable_thinking = session.think_budget > 0,
+      thinking_budget = session.think_budget,
+    },
+    messages = {
+      {
+        role = "system",
+        content = table.concat({
+          "You translate one prose hunk into its target artifact.",
+          "Target: " .. session.target .. ".",
+          "Return ONLY the artifact text for this hunk. No markdown fences unless the target itself is Markdown.",
+          "Do not explain or execute anything.",
+        }, " "),
+      },
+      {
+        role = "user",
+        content = table.concat({
+          "Prior context ledger (names/headings only): " .. (ledger ~= "" and ledger or "none"),
+          "Prose hunk:",
+          hunk.text,
+        }, "\n"),
+      },
+    },
+  }
+
+  local payload_json = vim.json.encode(payload)
+  local sse_buf = ""
+  local finished = false
+
+  local function handle_sse_line(raw_line)
+    local line = raw_line:gsub("\r$", "")
+    if not line:match("^data:%s*") then
+      return
+    end
+    local data = line:gsub("^data:%s*", "")
+    if data == "[DONE]" then
+      finished = true
+      return
+    end
+    local ok, obj = pcall(vim.json.decode, data)
+    if not ok or type(obj) ~= "table" then
+      return
+    end
+    local choice = (obj.choices or {})[1]
+    local delta = choice and choice.delta or {}
+    if type(delta.reasoning_content) == "string" and delta.reasoning_content ~= "" then
+      slot.reasoning_chars = (slot.reasoning_chars or 0) + #delta.reasoning_content
+    end
+    if type(delta.content) == "string" and delta.content ~= "" then
+      slot.content = (slot.content or "") .. delta.content
+    end
+    if choice and choice.finish_reason == "length" then
+      slot.truncated = true
+    end
+  end
+
+  local stderr_lines = {}
+  local job_id = vim.fn.jobstart({
+    "curl",
+    "-sS",
+    "-N",
+    "--connect-timeout", "3",
+    "--max-time", "180",
+    "-H", "Content-Type: application/json",
+    "-d", payload_json,
+    endpoint_url(),
+  }, {
+    on_stdout = function(_, data)
+      if session.closed or slot.rev ~= rev then
+        return
+      end
+      for i, chunk in ipairs(data or {}) do
+        if i == 1 then
+          sse_buf = sse_buf .. chunk
+        else
+          handle_sse_line(sse_buf)
+          sse_buf = chunk
+        end
+      end
+      vim.schedule(function()
+        if not session.closed and slot.rev == rev then
+          render_right_pane(session)
+        end
+      end)
+    end,
+    on_stderr = function(_, data)
+      for _, l in ipairs(data or {}) do
+        if l ~= "" then
+          stderr_lines[#stderr_lines + 1] = l
+        end
+      end
+    end,
+    on_exit = function(_, code)
+      if sse_buf ~= "" then
+        handle_sse_line(sse_buf)
+        sse_buf = ""
+      end
+      vim.schedule(function()
+        if session.closed or slot.rev ~= rev then
+          return
+        end
+        slot.job_id = nil
+        if code ~= 0 then
+          slot.status = "failed"
+          vim.notify(
+            "Vibe hunk failed (exit " .. tostring(code) .. "): " .. table.concat(stderr_lines, " "),
+            vim.log.levels.WARN
+          )
+        elseif slot.truncated then
+          slot.status = "partial"
+        elseif finished or (slot.content and slot.content ~= "") then
+          slot.status = "settled"
+        else
+          slot.status = "failed"
+        end
+        render_right_pane(session)
+      end)
+    end,
+  })
+
+  if job_id <= 0 then
+    slot.status = "failed"
+    render_right_pane(session)
+  else
+    slot.job_id = job_id
+  end
+end
+
+local function build_ledger(hunks)
+  local items = {}
+  for _, h in ipairs(hunks) do
+    local first = vim.trim(h.lines[1] or "")
+    if first ~= "" then
+      items[#items + 1] = first:sub(1, 80)
+    end
+  end
+  return table.concat(items, " | ")
+end
+
+local function reconcile_session(session)
+  if session.closed or not vim.api.nvim_buf_is_valid(session.left_buf) then
+    return
+  end
+  local lines = vim.api.nvim_buf_get_lines(session.left_buf, 0, -1, false)
+  local target, _, hunks = parse_outline(lines, session.target)
+  session.target = target
+
+  local new_order = {}
+  for _, h in ipairs(hunks) do
+    new_order[#new_order + 1] = h.hash
+  end
+  session.order = new_order
+
+  if not session.target or session.target == "" then
+    render_right_pane(session)
+    return
+  end
+
+  local ledger = build_ledger(hunks)
+  for _, h in ipairs(hunks) do
+    local existing = session.slots[h.hash]
+    if not existing then
+      start_hunk_stream(session, h, ledger)
+    end
+  end
+
+  render_right_pane(session)
+end
+
+local function save_right_pane(session)
+  if not vim.api.nvim_buf_is_valid(session.right_buf) then
+    return
+  end
+  local default_path = session.output_path or (vim.fn.getcwd() .. "/vibe-output.md")
+  vim.ui.input({ prompt = "Save vibe output to: ", default = default_path }, function(dest)
+    if not dest or vim.trim(dest) == "" then
+      return
+    end
+    local lines = vim.api.nvim_buf_get_lines(session.right_buf, 0, -1, false)
+    local ok, err = pcall(vim.fn.writefile, lines, dest)
+    if not ok then
+      vim.notify("Failed to save vibe output: " .. tostring(err), vim.log.levels.ERROR)
+      return
+    end
+    session.output_path = dest
+    vim.notify("Saved vibe output to " .. dest, vim.log.levels.INFO)
+  end)
+end
+
+local function close_session(session)
+  if session.closed then
+    return
+  end
+  session.closed = true
+  if session.timer then
+    pcall(function()
+      session.timer:stop()
+      session.timer:close()
+    end)
+    session.timer = nil
+  end
+  for _, slot in pairs(session.slots) do
+    cancel_slot_job(slot)
+  end
+end
+
+function M.open(args_str)
+  local raw = vim.trim(args_str or "")
+  local output_path = raw ~= "" and vim.fn.fnamemodify(raw, ":p") or nil
+  local target = infer_target_from_path(output_path) or "Markdown document"
+
+  local seed_lines = nil
+  if output_path and vim.fn.filereadable(output_path) == 1 then
+    local existing = vim.fn.readfile(output_path)
+    seed_lines = {
+      "# vibe: " .. target,
+      "",
+    }
+    for _, l in ipairs(existing) do
+      seed_lines[#seed_lines + 1] = l
+    end
+  end
+
+  local session = make_session({
+    target = target,
+    output_path = output_path,
+    seed_lines = seed_lines,
+  })
+
+  local function schedule_reconcile()
+    if session.closed then
+      return
+    end
+    session.timer:stop()
+    session.timer:start(session.debounce_ms, 0, vim.schedule_wrap(function()
+      reconcile_session(session)
+    end))
+  end
+
+  local aug = vim.api.nvim_create_augroup("CrapvimVibe_" .. tostring(session.left_buf), { clear = true })
+  vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
+    group = aug,
+    buffer = session.left_buf,
+    callback = schedule_reconcile,
+  })
+  vim.api.nvim_create_autocmd("BufWipeout", {
+    group = aug,
+    buffer = session.left_buf,
+    callback = function()
+      close_session(session)
+    end,
+  })
+
+  vim.keymap.set("n", "<C-s>", function()
+    save_right_pane(session)
+  end, { buffer = session.left_buf, desc = "Save vibe output pane" })
+
+  vim.keymap.set("n", "<leader>vc", function()
+    for _, slot in pairs(session.slots) do
+      if slot.job_id then
+        cancel_slot_job(slot)
+        slot.status = "cancelled"
+      end
+    end
+    render_right_pane(session)
+  end, { buffer = session.left_buf, desc = "Cancel active vibe hunk jobs" })
+
+  vim.keymap.set("n", "<leader>vl", function()
+    local lines = vim.api.nvim_buf_get_lines(session.left_buf, 0, -1, false)
+    local _, _, hunks = parse_outline(lines, session.target)
+    local cur = vim.api.nvim_win_get_cursor(session.left_win)[1]
+    for _, h in ipairs(hunks) do
+      if cur >= h.start_line and cur <= (h.start_line + #h.lines - 1) then
+        local slot = session.slots[h.hash]
+        if slot then
+          slot.pinned = not slot.pinned
+          render_right_pane(session)
+        end
+        break
+      end
+    end
+  end, { buffer = session.left_buf, desc = "Toggle pin/lock on current vibe hunk" })
+
+  render_right_pane(session)
+end
+
+vim.api.nvim_create_user_command("CrapvimVibe", function(opts)
+  M.open(opts.args)
+end, {
+  nargs = "?",
+  complete = "file",
+  desc = "Open two-pane async hunk-streaming Vibe Editor",
+})
+
+vim.keymap.set("n", "<leader>av", "<cmd>CrapvimVibe<cr>", {
+  desc = "Open Crapsh Vibe Editor",
+})
+
+return M
