@@ -26,14 +26,6 @@ local EXT_TO_TARGET = {
   toml = "TOML configuration",
 }
 
-local COMMENT_PREFIX_TO_TARGET = {
-  ["#"] = "Markdown document",
-  ["//"] = "source code",
-  ["--"] = "SQL script",
-  [";"] = "INI configuration",
-  ["<!--"] = "Markdown or HTML document",
-}
-
 local function endpoint_url()
   local base = vim.env.CRAPVIM_IKLLAMA_URL or "http://127.0.0.1:8080"
   return base:gsub("/+$", "") .. "/v1/chat/completions"
@@ -49,13 +41,22 @@ local function hash_text(str)
   if type(vim.fn.sha256) == "function" then
     return vim.fn.sha256(str)
   end
-  -- Fallback deterministic hash if sha256 is unavailable.
-  local h = 2166136261
-  for i = 1, #str do
-    h = bit.bxor(h, str:byte(i))
-    h = (h * 16777619) % 4294967296
+  local bit_mod = _G.bit
+  if not bit_mod then
+    local ok, mod = pcall(require, "bit")
+    if ok then
+      bit_mod = mod
+    end
   end
-  return string.format("%08x:%d", h, #str)
+  if bit_mod and bit_mod.bxor then
+    local h = 2166136261
+    for i = 1, #str do
+      h = bit_mod.bxor(h, str:byte(i))
+      h = (h * 16777619) % 4294967296
+    end
+    return string.format("%08x:%d", h, #str)
+  end
+  return string.format("len:%d:%s", #str, str:sub(1, 32))
 end
 
 local function infer_target_from_path(path)
@@ -74,19 +75,19 @@ local function parse_directive_line(line)
   if trimmed == "" then
     return nil
   end
-  local prefix, target = trimmed:match("^(#%s*vibe:%s*)(.+)$")
+  local _, target = trimmed:match("^(#%s*vibe:%s*)(.+)$")
   if target then
     return vim.trim(target), "#"
   end
-  prefix, target = trimmed:match("^(//%s*vibe:%s*)(.+)$")
+  _, target = trimmed:match("^(//%s*vibe:%s*)(.+)$")
   if target then
     return vim.trim(target), "//"
   end
-  prefix, target = trimmed:match("^(%-%-%s*vibe:%s*)(.+)$")
+  _, target = trimmed:match("^(%-%-%s*vibe:%s*)(.+)$")
   if target then
     return vim.trim(target), "--"
   end
-  prefix, target = trimmed:match("^(;%s*vibe:%s*)(.+)$")
+  _, target = trimmed:match("^(;%s*vibe:%s*)(.+)$")
   if target then
     return vim.trim(target), ";"
   end
@@ -97,8 +98,6 @@ local function parse_directive_line(line)
   return nil
 end
 
--- Splits left-pane lines into blank-line-delimited hunks.
--- Returns directive_target, directive_prefix, hunks_list
 local function parse_outline(lines, fallback_target)
   local directive_target = nil
   local directive_prefix = "#"
@@ -147,16 +146,31 @@ local function parse_outline(lines, fallback_target)
   return target, directive_prefix, hunks
 end
 
+local function is_normal_window(win)
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    return false
+  end
+  local cfg = vim.api.nvim_win_get_config(win)
+  if cfg and cfg.relative and cfg.relative ~= "" then
+    return false
+  end
+  local buf = vim.api.nvim_win_get_buf(win)
+  return vim.bo[buf].buftype == ""
+end
+
 local function make_session(opts)
   local session = {
     target = opts.target,
     output_path = opts.output_path,
     debounce_ms = opts.debounce_ms or 650,
+    render_throttle_ms = opts.render_throttle_ms or 120,
     think_budget = tonumber(vim.env.CRAPSH_VIBE_THINK_TOKENS or "1024") or 1024,
     max_tokens = tonumber(vim.env.CRAPSH_VIBE_MAX_TOKENS or "2048") or 2048,
     timer = vim.uv.new_timer(),
-    slots = {}, -- keyed by hunk hash -> { hash, status, content, reasoning, job_id, rev, pinned }
-    order = {}, -- ordered list of hunk hashes from last parse
+    render_timer = vim.uv.new_timer(),
+    render_pending = false,
+    slots = {},
+    order = {},
     rev_counter = 0,
     closed = false,
   }
@@ -184,7 +198,11 @@ local function make_session(opts)
   end
   vim.api.nvim_buf_set_lines(left_buf, 0, -1, false, seed_lines)
 
-  vim.cmd("vsplit")
+  if not is_normal_window(vim.api.nvim_get_current_win()) then
+    vim.cmd("tabnew")
+  else
+    vim.cmd("vsplit")
+  end
   local left_win = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(left_win, left_buf)
 
@@ -272,6 +290,17 @@ local function render_right_pane(session)
   end
 end
 
+local function schedule_render(session)
+  if session.closed or session.render_pending or not session.render_timer then
+    return
+  end
+  session.render_pending = true
+  session.render_timer:start(session.render_throttle_ms, 0, vim.schedule_wrap(function()
+    session.render_pending = false
+    render_right_pane(session)
+  end))
+end
+
 local function start_hunk_stream(session, hunk, ledger)
   if session.closed or not session.target or session.target == "" then
     return
@@ -301,12 +330,12 @@ local function start_hunk_stream(session, hunk, ledger)
   slot.status = "translating"
   slot.content = ""
   slot.reasoning_chars = 0
+  slot.truncated = false
 
   local payload = {
     model = model_name(),
     stream = true,
     max_tokens = session.max_tokens,
-    -- Hint for runtimes that accept a reasoning/thinking budget; ignored if unsupported.
     chat_template_kwargs = {
       enable_thinking = session.think_budget > 0,
       thinking_budget = session.think_budget,
@@ -375,20 +404,22 @@ local function start_hunk_stream(session, hunk, ledger)
     endpoint_url(),
   }, {
     on_stdout = function(_, data)
-      if session.closed or slot.rev ~= rev then
+      if session.closed or slot.rev ~= rev or not data then
         return
       end
-      for i, chunk in ipairs(data or {}) do
-        if i == 1 then
-          sse_buf = sse_buf .. chunk
-        else
-          handle_sse_line(sse_buf)
-          sse_buf = chunk
+      sse_buf = sse_buf .. table.concat(data, "\n")
+      while true do
+        local nl = sse_buf:find("\n", 1, true)
+        if not nl then
+          break
         end
+        local line = sse_buf:sub(1, nl - 1)
+        sse_buf = sse_buf:sub(nl + 1)
+        handle_sse_line(line)
       end
       vim.schedule(function()
         if not session.closed and slot.rev == rev then
-          render_right_pane(session)
+          schedule_render(session)
         end
       end)
     end,
@@ -455,10 +486,20 @@ local function reconcile_session(session)
   session.target = target
 
   local new_order = {}
+  local active_hashes = {}
   for _, h in ipairs(hunks) do
     new_order[#new_order + 1] = h.hash
+    active_hashes[h.hash] = true
   end
   session.order = new_order
+
+  -- Prune stale slots and cancel any in-flight jobs for removed/edited hunks.
+  for h, slot in pairs(session.slots) do
+    if not active_hashes[h] then
+      cancel_slot_job(slot)
+      session.slots[h] = nil
+    end
+  end
 
   if not session.target or session.target == "" then
     render_right_pane(session)
@@ -501,12 +542,14 @@ local function close_session(session)
     return
   end
   session.closed = true
-  if session.timer then
-    pcall(function()
-      session.timer:stop()
-      session.timer:close()
-    end)
-    session.timer = nil
+  for _, tname in ipairs({ "timer", "render_timer" }) do
+    if session[tname] then
+      pcall(function()
+        session[tname]:stop()
+        session[tname]:close()
+      end)
+      session[tname] = nil
+    end
   end
   for _, slot in pairs(session.slots) do
     cancel_slot_job(slot)
@@ -537,7 +580,7 @@ function M.open(args_str)
   })
 
   local function schedule_reconcile()
-    if session.closed then
+    if session.closed or not session.timer then
       return
     end
     session.timer:stop()
@@ -601,8 +644,10 @@ end, {
   desc = "Open two-pane async hunk-streaming Vibe Editor",
 })
 
-vim.keymap.set("n", "<leader>av", "<cmd>CrapvimVibe<cr>", {
-  desc = "Open Crapsh Vibe Editor",
-})
+if vim.fn.maparg("<leader>av", "n") == "" then
+  vim.keymap.set("n", "<leader>av", "<cmd>CrapvimVibe<cr>", {
+    desc = "Open Crapsh Vibe Editor",
+  })
+end
 
 return M
