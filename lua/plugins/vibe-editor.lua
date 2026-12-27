@@ -37,26 +37,16 @@ local function model_name()
     or "qwen4-swift-iq4-xs"
 end
 
+-- 1) hash_text: no raw content fallback, no bit-module dance
 local function hash_text(str)
   if type(vim.fn.sha256) == "function" then
     return vim.fn.sha256(str)
   end
-  local bit_mod = _G.bit
-  if not bit_mod then
-    local ok, mod = pcall(require, "bit")
-    if ok then
-      bit_mod = mod
-    end
+  local h = 2166136261
+  for i = 1, #str do
+    h = (h * 31 + str:byte(i)) % 4294967296
   end
-  if bit_mod and bit_mod.bxor then
-    local h = 2166136261
-    for i = 1, #str do
-      h = bit_mod.bxor(h, str:byte(i))
-      h = (h * 16777619) % 4294967296
-    end
-    return string.format("%08x:%d", h, #str)
-  end
-  return string.format("len:%d:%s", #str, str:sub(1, 32))
+  return string.format("len:%d:h%08x", #str, h)
 end
 
 local function infer_target_from_path(path)
@@ -198,13 +188,25 @@ local function make_session(opts)
   end
   vim.api.nvim_buf_set_lines(left_buf, 0, -1, false, seed_lines)
 
+  -- 2) make_session: clean tabnew fallback when not in a normal window
+  local created_scratch_buf = nil
+
   if not is_normal_window(vim.api.nvim_get_current_win()) then
+    created_scratch_buf = vim.api.nvim_get_current_buf()
     vim.cmd("tabnew")
   else
     vim.cmd("vsplit")
   end
   local left_win = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(left_win, left_buf)
+  if created_scratch_buf
+    and vim.api.nvim_buf_is_valid(created_scratch_buf)
+    and vim.bo[created_scratch_buf].buftype == ""
+    and not vim.bo[created_scratch_buf].modified
+    and vim.api.nvim_buf_get_name(created_scratch_buf) == ""
+  then
+    pcall(vim.api.nvim_buf_delete, created_scratch_buf, { unload = false })
+  end
 
   vim.cmd("botright vsplit")
   local right_win = vim.api.nvim_get_current_win()
@@ -290,6 +292,7 @@ local function render_right_pane(session)
   end
 end
 
+-- 3) schedule_render: re-check session.closed inside scheduled callback
 local function schedule_render(session)
   if session.closed or session.render_pending or not session.render_timer then
     return
@@ -297,6 +300,9 @@ local function schedule_render(session)
   session.render_pending = true
   session.render_timer:start(session.render_throttle_ms, 0, vim.schedule_wrap(function()
     session.render_pending = false
+    if session.closed then
+      return
+    end
     render_right_pane(session)
   end))
 end
@@ -493,12 +499,17 @@ local function reconcile_session(session)
   end
   session.order = new_order
 
-  -- Prune stale slots and cancel any in-flight jobs for removed/edited hunks.
-  for h, slot in pairs(session.slots) do
+  -- 4) reconcile_session: two-pass slot pruning
+  local stale_hashes = {}
+  for h in pairs(session.slots) do
     if not active_hashes[h] then
-      cancel_slot_job(slot)
-      session.slots[h] = nil
+      stale_hashes[#stale_hashes + 1] = h
     end
+  end
+  for _, h in ipairs(stale_hashes) do
+    local slot = session.slots[h]
+    cancel_slot_job(slot)
+    session.slots[h] = nil
   end
 
   if not session.target or session.target == "" then
