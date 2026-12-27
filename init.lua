@@ -61,3 +61,6 @@ require("lazy").setup({
   checker = { enabled = false },
   change_detection = { notify = false },
 })
+
+require("vibe-editor")
+
