@@ -190,14 +190,15 @@ local function make_session(opts)
 
   -- 2) make_session: clean tabnew fallback when not in a normal window
   local created_scratch_buf = nil
+  local left_win
 
   if not is_normal_window(vim.api.nvim_get_current_win()) then
     created_scratch_buf = vim.api.nvim_get_current_buf()
     vim.cmd("tabnew")
+    left_win = vim.api.nvim_get_current_win()
   else
-    vim.cmd("vsplit")
+    left_win = vim.api.nvim_get_current_win()
   end
-  local left_win = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(left_win, left_buf)
   if created_scratch_buf
     and vim.api.nvim_buf_is_valid(created_scratch_buf)

@@ -56,6 +56,13 @@ class TestCrapvimConfig(unittest.TestCase):
         self.assertIn("on_stderr", text)
         self.assertIn("on_exit", text)
 
+    def test_vibe_editor_does_not_display_three_columns(self) -> None:
+        text = (
+            REPOSITORY_ROOT / "lua" / "vibe-editor.lua"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn('vim.cmd("vsplit")', text)
+        self.assertIn('vim.cmd("botright vsplit")', text)
+
 
 if __name__ == "__main__":
     unittest.main()
