@@ -14,6 +14,7 @@ server. It does not require a cloud API.
 - Qwen4 Jinja system-message merging
 - Loopback-first defaults and environment overrides
 - Native diagnostics and spellcheck keymaps
+- Vibe Editor two-pane hunk streaming (`:CrapvimVibe`, `<leader>av`)
 
 ## Install
 
@@ -73,6 +74,12 @@ Memory is disabled for Neovim by setting `CRAPSH_MEMORY=0`.
 - `<C-]>`: dismiss ghost text
 - `<leader>e`: show line diagnostics
 - `[d` / `]d`: previous/next diagnostic
+- `<leader>av`: open the two-pane Vibe Editor (`:CrapvimVibe`)
+
+Inside the Vibe Editor:
+- `<C-s>`: save right pane to a path you choose
+- `<leader>vl`: toggle pin/lock on current hunk
+- `<leader>vc`: cancel all streaming hunk jobs
 
 ## Verify
 
