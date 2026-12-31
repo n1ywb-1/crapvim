@@ -3,6 +3,9 @@
 
 local M = {}
 
+-- Expose internal functions for vibe-plan.lua
+M._make_session = nil  -- will be set after make_session definition
+
 local ns_status = vim.api.nvim_create_namespace("crapvim_vibe_status")
 
 local EXT_TO_TARGET = {
@@ -88,6 +91,7 @@ local function parse_directive_line(line)
   return nil
 end
 
+M._parse_outline = parse_outline
 local function parse_outline(lines, fallback_target)
   local directive_target = nil
   local directive_prefix = "#"
@@ -224,6 +228,14 @@ local function make_session(opts)
   return session
 end
 
+M._make_session = make_session
+M._parse_outline = parse_outline
+M._build_ledger = build_ledger
+M._render_right_pane = render_right_pane
+M._start_hunk_stream = start_hunk_stream
+M._cancel_slot_job = cancel_slot_job
+M._close_session = close_session
+
 local function cancel_slot_job(slot)
   if slot and slot.job_id and slot.job_id > 0 then
     local jid = slot.job_id
@@ -232,6 +244,9 @@ local function cancel_slot_job(slot)
   end
 end
 
+M._cancel_slot_job = cancel_slot_job
+
+M._render_right_pane = render_right_pane
 local function render_right_pane(session)
   if session.closed or not vim.api.nvim_buf_is_valid(session.right_buf) then
     return
@@ -308,6 +323,7 @@ local function schedule_render(session)
   end))
 end
 
+M._start_hunk_stream = start_hunk_stream
 local function start_hunk_stream(session, hunk, ledger)
   if session.closed or not session.target or session.target == "" then
     return
@@ -473,6 +489,160 @@ local function start_hunk_stream(session, hunk, ledger)
   end
 end
 
+-- Plan-specific hunk stream with custom system prompt
+local function start_hunk_stream_plan(session, prompt, system_prompt)
+  if session.closed then
+    return
+  end
+
+  local hunk = { text = prompt, hash = "plan-" .. vim.uv.hrtime() }
+  local slot = {
+    hash = hunk.hash,
+    status = "waiting",
+    content = "",
+    reasoning_chars = 0,
+    pinned = false,
+    rev = 0,
+  }
+  session.slots[hunk.hash] = slot
+
+  cancel_slot_job(slot)
+  session.rev_counter = session.rev_counter + 1
+  local rev = session.rev_counter
+  slot.rev = rev
+  slot.status = "translating"
+  slot.content = ""
+  slot.reasoning_chars = 0
+  slot.truncated = false
+
+  local payload = {
+    model = model_name(),
+    stream = true,
+    max_tokens = session.max_tokens,
+    chat_template_kwargs = {
+      enable_thinking = session.think_budget > 0,
+      thinking_budget = session.think_budget,
+    },
+    messages = {
+      {
+        role = "system",
+        content = system_prompt,
+      },
+      {
+        role = "user",
+        content = prompt,
+      },
+    },
+  }
+
+  local payload_json = vim.json.encode(payload)
+  local sse_buf = ""
+  local finished = false
+
+  local function handle_sse_line(raw_line)
+    local line = raw_line:gsub("
+$", "")
+    if not line:match("^data:%s*") then
+      return
+    end
+    local data = line:gsub("^data:%s*", "")
+    if data == "[DONE]" then
+      finished = true
+      return
+    end
+    local ok, obj = pcall(vim.json.decode, data)
+    if not ok or type(obj) ~= "table" then
+      return
+    end
+    local choice = (obj.choices or {})[1]
+    local delta = choice and choice.delta or {}
+    if type(delta.reasoning_content) == "string" and delta.reasoning_content ~= "" then
+      slot.reasoning_chars = (slot.reasoning_chars or 0) + #delta.reasoning_content
+    end
+    if type(delta.content) == "string" and delta.content ~= "" then
+      slot.content = (slot.content or "") .. delta.content
+    end
+    if choice and choice.finish_reason == "length" then
+      slot.truncated = true
+    end
+  end
+
+  local stderr_lines = {}
+  local job_id = vim.fn.jobstart({
+    "curl",
+    "-sS",
+    "-N",
+    "--connect-timeout", "3",
+    "--max-time", "180",
+    "-H", "Content-Type: application/json",
+    "-d", payload_json,
+    endpoint_url(),
+  }, {
+    on_stdout = function(_, data)
+      if session.closed or slot.rev ~= rev or not data then
+        return
+      end
+      sse_buf = sse_buf .. table.concat(data, "\n")
+      while true do
+        local nl = sse_buf:find("\n", 1, true)
+        if not nl then
+          break
+        end
+        local line = sse_buf:sub(1, nl - 1)
+        sse_buf = sse_buf:sub(nl + 1)
+        handle_sse_line(line)
+      end
+      vim.schedule(function()
+        if not session.closed and slot.rev == rev then
+          schedule_render(session)
+        end
+      end)
+    end,
+    on_stderr = function(_, data)
+      for _, l in ipairs(data or {}) do
+        if l ~= "" then
+          stderr_lines[#stderr_lines + 1] = l
+        end
+      end
+    end,
+    on_exit = function(_, code)
+      if sse_buf ~= "" then
+        handle_sse_line(sse_buf)
+        sse_buf = ""
+      end
+      vim.schedule(function()
+        if session.closed or slot.rev ~= rev then
+          return
+        end
+        slot.job_id = nil
+        if code ~= 0 then
+          slot.status = "failed"
+          vim.notify(
+            "Vibe hunk failed (exit " .. tostring(code) .. "): " .. table.concat(stderr_lines, " "),
+            vim.log.levels.WARN
+          )
+        elseif slot.truncated then
+          slot.status = "partial"
+        elseif finished or (slot.content and slot.content ~= "") then
+          slot.status = "settled"
+        else
+          slot.status = "failed"
+        end
+        render_right_pane(session)
+      end)
+    end,
+  })
+
+  if job_id <= 0 then
+    slot.status = "failed"
+    render_right_pane(session)
+  else
+    slot.job_id = job_id
+  end
+end
+
+M._start_hunk_stream_plan = start_hunk_stream_plan
+
 local function build_ledger(hunks)
   local items = {}
   for _, h in ipairs(hunks) do
@@ -484,6 +654,9 @@ local function build_ledger(hunks)
   return table.concat(items, " | ")
 end
 
+M._build_ledger = build_ledger
+
+M._reconcile_session = reconcile_session
 local function reconcile_session(session)
   if session.closed or not vim.api.nvim_buf_is_valid(session.left_buf) then
     return
@@ -567,6 +740,8 @@ local function close_session(session)
     cancel_slot_job(slot)
   end
 end
+
+M._close_session = close_session
 
 function M.open(args_str)
   local raw = vim.trim(args_str or "")
