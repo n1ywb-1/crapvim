@@ -33,6 +33,69 @@ local function find_stage(name)
   return nil
 end
 
+local function extract_ids(text)
+  local ids = {}
+  for id in (text or ""):gmatch("%f[%w](R%d+)%f[%W]") do
+    ids[id] = true
+  end
+  for id in (text or ""):gmatch("%f[%w](S%d+)%f[%W]") do
+    ids[id] = true
+  end
+  for id in (text or ""):gmatch("%f[%w](P%d+)%f[%W]") do
+    ids[id] = true
+  end
+  for id in (text or ""):gmatch("%f[%w](Q%d+)%f[%W]") do
+    ids[id] = true
+  end
+  return ids
+end
+
+local PLAN_MODE = {
+  name = "plan",
+  needs_llm_check = false,
+  parse = function(lines, fallback_target)
+    return vibe_editor._parse_outline(lines, fallback_target)
+  end,
+  build_messages = function(session, hunk, _)
+    return {
+      {
+        role = "system",
+        content = "You are a precise planning assistant. Follow the user's instructions exactly. Output only the requested content without fences, commentary, or meta-text.",
+      },
+      {
+        role = "user",
+        content = session.stage.prompt .. "\n\nINPUT:\n" .. hunk.text,
+      },
+    }
+  end,
+  extract_keys = function(hunk, slot)
+    return extract_ids(hunk.text .. "\n" .. (slot and slot.content or ""))
+  end,
+  find_candidates = function(changed_indices, hunks, term_index)
+    local changed_ids = {}
+    for _, idx in ipairs(changed_indices) do
+      for id in pairs(extract_ids(hunks[idx].text)) do
+        changed_ids[id] = true
+      end
+    end
+    local candidates = {}
+    for idx, h in ipairs(hunks) do
+      if not changed_indices[idx] then
+        local slot_key = h.hash
+        if term_index then
+          for id in pairs(changed_ids) do
+            if term_index[id] and term_index[id][slot_key] then
+              candidates[#candidates + 1] = idx
+              break
+            end
+          end
+        end
+      end
+    end
+    return candidates
+  end,
+}
+
 local function load_state(plan_dir)
   local state_file = plan_dir .. "/state.json"
   local f = io.open(state_file, "r")
@@ -126,6 +189,7 @@ function M.open(plan_dir)
     plan_dir = plan_dir,
     stage = stage,
     state = state,
+    mode = PLAN_MODE,
   })
 
   -- Store session globally for commands
@@ -154,10 +218,8 @@ function M.generate()
   -- Build the prompt with stage-specific instructions
   local prompt = stage.prompt .. "\n\nINPUT:\n" .. left_content
 
-  -- Use the exposed _start_hunk_stream_plan with custom system prompt
-  local system_prompt = "You are a precise planning assistant. Follow the user's instructions exactly. Output only the requested content without fences, commentary, or meta-text."
-
-  vibe_editor._start_hunk_stream_plan(session, prompt, system_prompt)
+  -- Use the shared _start_hunk_stream with the plan hunk built from left content
+  vibe_editor._start_hunk_stream(session, { text = left_content, hash = "plan-" .. vim.uv.hrtime() }, "")
 end
 
 function M.check()

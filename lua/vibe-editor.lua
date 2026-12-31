@@ -3,9 +3,6 @@
 
 local M = {}
 
--- Expose internal functions for vibe-plan.lua
-M._make_session = nil  -- will be set after make_session definition
-
 local ns_status = vim.api.nvim_create_namespace("crapvim_vibe_status")
 
 local EXT_TO_TARGET = {
@@ -38,6 +35,16 @@ local function model_name()
   return vim.env.CRAPSH_VIBE_MODEL
     or vim.env.CRAPVIM_IKLLAMA_MODEL
     or "qwen4-swift-iq4-xs"
+end
+
+local function invalidator_url()
+  return (vim.env.CRAPVIM_INVALIDATOR_URL
+    or vim.env.CRAPVIM_IKLLAMA_URL
+    or "http://127.0.0.1:8080"):gsub("/+$", "") .. "/v1/chat/completions"
+end
+
+local function invalidator_model()
+  return vim.env.CRAPSH_VIBE_INVALIDATOR_MODEL or model_name()
 end
 
 -- 1) hash_text: no raw content fallback, no bit-module dance
@@ -91,7 +98,6 @@ local function parse_directive_line(line)
   return nil
 end
 
-M._parse_outline = parse_outline
 local function parse_outline(lines, fallback_target)
   local directive_target = nil
   local directive_prefix = "#"
@@ -140,6 +146,74 @@ local function parse_outline(lines, fallback_target)
   return target, directive_prefix, hunks
 end
 
+local function extract_terms(text)
+  local terms = {}
+  for tok in (text or ""):gmatch("[%a_][%w_%-]*") do
+    if #tok >= 3 then
+      terms[tok:lower()] = true
+    end
+  end
+  return terms
+end
+
+local DEFAULT_MODE = {
+  name = "freeform",
+  needs_llm_check = true,
+  parse = parse_outline,
+  build_messages = function(session, hunk, ledger)
+    return {
+      {
+        role = "system",
+        content = table.concat({
+          "You translate one prose hunk into its target artifact.",
+          "Target: " .. session.target .. ".",
+          "Return ONLY the artifact text for this hunk. No markdown fences unless the target itself is Markdown.",
+          "Do not explain or execute anything.",
+        }, " "),
+      },
+      {
+        role = "user",
+        content = table.concat({
+          "Prior context ledger (names/headings only): " .. (ledger ~= "" and ledger or "none"),
+          "Prose hunk:",
+          hunk.text,
+        }, "\n"),
+      },
+    }
+  end,
+  extract_keys = function(hunk, slot)
+    return extract_terms(hunk.text .. "\n" .. (slot and slot.content or ""))
+  end,
+  find_candidates = function(changed_indices, hunks, term_index)
+    local min_changed_idx = nil
+    for _, idx in ipairs(changed_indices) do
+      if min_changed_idx == nil or idx < min_changed_idx then
+        min_changed_idx = idx
+      end
+    end
+
+    local changed_terms = {}
+    for _, idx in ipairs(changed_indices) do
+      for term in pairs(extract_terms(hunks[idx].text)) do
+        changed_terms[term] = true
+      end
+    end
+
+    local candidates = {}
+    for idx, h in ipairs(hunks) do
+      if idx > min_changed_idx and not changed_indices[idx] then
+        for term in pairs(changed_terms) do
+          if term_index[term] and term_index[term][h.hash] then
+            candidates[#candidates + 1] = idx
+            break
+          end
+        end
+      end
+    end
+    return candidates
+  end,
+}
+
 local function is_normal_window(win)
   if not win or not vim.api.nvim_win_is_valid(win) then
     return false
@@ -167,6 +241,16 @@ local function make_session(opts)
     order = {},
     rev_counter = 0,
     closed = false,
+    mode = opts.mode or DEFAULT_MODE,
+    left_label = opts.left_label,
+    right_label = opts.right_label,
+    stage = opts.stage,
+    state = opts.state,
+    plan_dir = opts.plan_dir,
+    term_index = {},
+    hunk_keys = {},
+    invalidation_job_id = nil,
+    invalidation_rev = 0,
   }
 
   local left_buf = vim.api.nvim_create_buf(false, true)
@@ -182,6 +266,9 @@ local function make_session(opts)
   vim.bo[right_buf].modifiable = false
 
   local seed_lines = opts.seed_lines
+  if opts.left_content then
+    seed_lines = vim.split(opts.left_content, "\n", { plain = true })
+  end
   if not seed_lines or #seed_lines == 0 then
     local target_label = session.target or "Markdown document"
     seed_lines = {
@@ -225,16 +312,19 @@ local function make_session(opts)
   session.left_win = left_win
   session.right_win = right_win
 
+  if opts.right_content and opts.right_content ~= "" then
+    local right_lines = vim.split(opts.right_content, "\n", { plain = true })
+    vim.bo[right_buf].modifiable = true
+    vim.api.nvim_buf_set_lines(right_buf, 0, -1, false, right_lines)
+    vim.bo[right_buf].modifiable = false
+  end
+
+  if session.left_label then
+    vim.wo[left_win].winbar = session.left_label
+  end
+
   return session
 end
-
-M._make_session = make_session
-M._parse_outline = parse_outline
-M._build_ledger = build_ledger
-M._render_right_pane = render_right_pane
-M._start_hunk_stream = start_hunk_stream
-M._cancel_slot_job = cancel_slot_job
-M._close_session = close_session
 
 local function cancel_slot_job(slot)
   if slot and slot.job_id and slot.job_id > 0 then
@@ -244,9 +334,6 @@ local function cancel_slot_job(slot)
   end
 end
 
-M._cancel_slot_job = cancel_slot_job
-
-M._render_right_pane = render_right_pane
 local function render_right_pane(session)
   if session.closed or not vim.api.nvim_buf_is_valid(session.right_buf) then
     return
@@ -323,7 +410,6 @@ local function schedule_render(session)
   end))
 end
 
-M._start_hunk_stream = start_hunk_stream
 local function start_hunk_stream(session, hunk, ledger)
   if session.closed or not session.target or session.target == "" then
     return
@@ -363,26 +449,8 @@ local function start_hunk_stream(session, hunk, ledger)
       enable_thinking = session.think_budget > 0,
       thinking_budget = session.think_budget,
     },
-    messages = {
-      {
-        role = "system",
-        content = table.concat({
-          "You translate one prose hunk into its target artifact.",
-          "Target: " .. session.target .. ".",
-          "Return ONLY the artifact text for this hunk. No markdown fences unless the target itself is Markdown.",
-          "Do not explain or execute anything.",
-        }, " "),
-      },
-      {
-        role = "user",
-        content = table.concat({
-          "Prior context ledger (names/headings only): " .. (ledger ~= "" and ledger or "none"),
-          "Prose hunk:",
-          hunk.text,
-        }, "\n"),
-      },
-    },
   }
+  payload.messages = session.mode.build_messages(session, hunk, ledger)
 
   local payload_json = vim.json.encode(payload)
   local sse_buf = ""
@@ -473,6 +541,7 @@ local function start_hunk_stream(session, hunk, ledger)
           slot.status = "partial"
         elseif finished or (slot.content and slot.content ~= "") then
           slot.status = "settled"
+          update_term_index(session, hunk, slot)
         else
           slot.status = "failed"
         end
@@ -488,160 +557,6 @@ local function start_hunk_stream(session, hunk, ledger)
     slot.job_id = job_id
   end
 end
-
--- Plan-specific hunk stream with custom system prompt
-local function start_hunk_stream_plan(session, prompt, system_prompt)
-  if session.closed then
-    return
-  end
-
-  local hunk = { text = prompt, hash = "plan-" .. vim.uv.hrtime() }
-  local slot = {
-    hash = hunk.hash,
-    status = "waiting",
-    content = "",
-    reasoning_chars = 0,
-    pinned = false,
-    rev = 0,
-  }
-  session.slots[hunk.hash] = slot
-
-  cancel_slot_job(slot)
-  session.rev_counter = session.rev_counter + 1
-  local rev = session.rev_counter
-  slot.rev = rev
-  slot.status = "translating"
-  slot.content = ""
-  slot.reasoning_chars = 0
-  slot.truncated = false
-
-  local payload = {
-    model = model_name(),
-    stream = true,
-    max_tokens = session.max_tokens,
-    chat_template_kwargs = {
-      enable_thinking = session.think_budget > 0,
-      thinking_budget = session.think_budget,
-    },
-    messages = {
-      {
-        role = "system",
-        content = system_prompt,
-      },
-      {
-        role = "user",
-        content = prompt,
-      },
-    },
-  }
-
-  local payload_json = vim.json.encode(payload)
-  local sse_buf = ""
-  local finished = false
-
-  local function handle_sse_line(raw_line)
-    local line = raw_line:gsub("
-$", "")
-    if not line:match("^data:%s*") then
-      return
-    end
-    local data = line:gsub("^data:%s*", "")
-    if data == "[DONE]" then
-      finished = true
-      return
-    end
-    local ok, obj = pcall(vim.json.decode, data)
-    if not ok or type(obj) ~= "table" then
-      return
-    end
-    local choice = (obj.choices or {})[1]
-    local delta = choice and choice.delta or {}
-    if type(delta.reasoning_content) == "string" and delta.reasoning_content ~= "" then
-      slot.reasoning_chars = (slot.reasoning_chars or 0) + #delta.reasoning_content
-    end
-    if type(delta.content) == "string" and delta.content ~= "" then
-      slot.content = (slot.content or "") .. delta.content
-    end
-    if choice and choice.finish_reason == "length" then
-      slot.truncated = true
-    end
-  end
-
-  local stderr_lines = {}
-  local job_id = vim.fn.jobstart({
-    "curl",
-    "-sS",
-    "-N",
-    "--connect-timeout", "3",
-    "--max-time", "180",
-    "-H", "Content-Type: application/json",
-    "-d", payload_json,
-    endpoint_url(),
-  }, {
-    on_stdout = function(_, data)
-      if session.closed or slot.rev ~= rev or not data then
-        return
-      end
-      sse_buf = sse_buf .. table.concat(data, "\n")
-      while true do
-        local nl = sse_buf:find("\n", 1, true)
-        if not nl then
-          break
-        end
-        local line = sse_buf:sub(1, nl - 1)
-        sse_buf = sse_buf:sub(nl + 1)
-        handle_sse_line(line)
-      end
-      vim.schedule(function()
-        if not session.closed and slot.rev == rev then
-          schedule_render(session)
-        end
-      end)
-    end,
-    on_stderr = function(_, data)
-      for _, l in ipairs(data or {}) do
-        if l ~= "" then
-          stderr_lines[#stderr_lines + 1] = l
-        end
-      end
-    end,
-    on_exit = function(_, code)
-      if sse_buf ~= "" then
-        handle_sse_line(sse_buf)
-        sse_buf = ""
-      end
-      vim.schedule(function()
-        if session.closed or slot.rev ~= rev then
-          return
-        end
-        slot.job_id = nil
-        if code ~= 0 then
-          slot.status = "failed"
-          vim.notify(
-            "Vibe hunk failed (exit " .. tostring(code) .. "): " .. table.concat(stderr_lines, " "),
-            vim.log.levels.WARN
-          )
-        elseif slot.truncated then
-          slot.status = "partial"
-        elseif finished or (slot.content and slot.content ~= "") then
-          slot.status = "settled"
-        else
-          slot.status = "failed"
-        end
-        render_right_pane(session)
-      end)
-    end,
-  })
-
-  if job_id <= 0 then
-    slot.status = "failed"
-    render_right_pane(session)
-  else
-    slot.job_id = job_id
-  end
-end
-
-M._start_hunk_stream_plan = start_hunk_stream_plan
 
 local function build_ledger(hunks)
   local items = {}
@@ -654,26 +569,153 @@ local function build_ledger(hunks)
   return table.concat(items, " | ")
 end
 
-M._build_ledger = build_ledger
+local function check_affected_hunks(session, hunks, changed_indices, ledger)
+  if session.closed or #changed_indices == 0 then
+    return
+  end
 
-M._reconcile_session = reconcile_session
+  local raw_candidates = session.mode.find_candidates(changed_indices, hunks, session.term_index)
+
+  local candidates = {}
+  for _, idx in ipairs(raw_candidates) do
+    if not changed_indices[idx] then
+      local slot = session.slots[hunks[idx].hash]
+      if slot and not slot.pinned and slot.status ~= "translating" then
+        candidates[#candidates + 1] = idx
+      end
+    end
+  end
+
+  if #candidates == 0 then
+    return
+  end
+
+  if not session.mode.needs_llm_check then
+    for _, idx in ipairs(candidates) do
+      start_hunk_stream(session, hunks[idx], ledger)
+    end
+    render_right_pane(session)
+    return
+  end
+
+  cancel_invalidation_job(session)
+  session.invalidation_rev = session.invalidation_rev + 1
+  local rev = session.invalidation_rev
+
+  local changed_text = {}
+  for _, idx in ipairs(changed_indices) do
+    local snippet = hunks[idx].text:sub(1, 300):gsub("\n", " ")
+    changed_text[#changed_text + 1] = "[" .. idx .. "] " .. snippet
+  end
+
+  local candidate_text = {}
+  for _, idx in ipairs(candidates) do
+    local snippet = hunks[idx].text:sub(1, 200):gsub("\n", " ")
+    candidate_text[#candidate_text + 1] = "[" .. idx .. "] " .. snippet
+  end
+
+  local payload = {
+    model = invalidator_model(),
+    stream = false,
+    temperature = 0,
+    max_tokens = 128,
+    response_format = { type = "json_object" },
+    messages = {
+      {
+        role = "system",
+        content = "Return ONLY {\"rerender\": [idx, ...]} for candidate hunks whose output must be re-rendered due to the changed hunks. Return {\"rerender\": []} if none are affected.",
+      },
+      {
+        role = "user",
+        content = table.concat({
+          "Target: " .. tostring(session.target),
+          "",
+          "Changed hunks:",
+          table.concat(changed_text, "\n"),
+          "",
+          "Candidate hunks:",
+          table.concat(candidate_text, "\n"),
+        }, "\n"),
+      },
+    },
+  }
+
+  local payload_json = vim.json.encode(payload)
+  local stderr_lines = {}
+
+  session.invalidation_job_id = vim.fn.jobstart({
+    "curl",
+    "-sS",
+    "--connect-timeout", "2",
+    "--max-time", "15",
+    "-H", "Content-Type: application/json",
+    "-d", payload_json,
+    invalidator_url(),
+  }, {
+    on_stdout = function(_, data) end,
+    on_stderr = function(_, data)
+      for _, l in ipairs(data or {}) do
+        if l ~= "" then
+          stderr_lines[#stderr_lines + 1] = l
+        end
+      end
+    end,
+    on_exit = function(_, code)
+      vim.schedule(function()
+        if session.closed or session.invalidation_rev ~= rev then
+          return
+        end
+        session.invalidation_job_id = nil
+        if code ~= 0 then
+          return
+        end
+        local ok, decoded = pcall(vim.json.decode, table.concat(stderr_lines, "\n"))
+        if not ok or type(decoded) ~= "table" then
+          return
+        end
+        local content = decoded and decoded.choices and decoded.choices[1] and decoded.choices[1].message and decoded.choices[1].message.content
+        if not content then
+          return
+        end
+        local ok2, parsed = pcall(vim.json.decode, content)
+        if not ok2 or type(parsed) ~= "table" or type(parsed.rerender) ~= "table" then
+          return
+        end
+        for _, idx in ipairs(parsed.rerender) do
+          if type(idx) == "number" and hunks[idx]
+            and not changed_indices[idx]
+            and session.slots[hunks[idx].hash]
+            and not session.slots[hunks[idx].hash].pinned
+            and session.slots[hunks[idx].hash].status ~= "translating" then
+            start_hunk_stream(session, hunks[idx], ledger)
+          end
+        end
+        render_right_pane(session)
+      end)
+    end,
+  })
+end
+
 local function reconcile_session(session)
   if session.closed or not vim.api.nvim_buf_is_valid(session.left_buf) then
     return
   end
   local lines = vim.api.nvim_buf_get_lines(session.left_buf, 0, -1, false)
-  local target, _, hunks = parse_outline(lines, session.target)
+  local target, _, hunks = session.mode.parse(lines, session.target)
   session.target = target
 
   local new_order = {}
   local active_hashes = {}
-  for _, h in ipairs(hunks) do
+  local changed_indices = {}
+  for i, h in ipairs(hunks) do
     new_order[#new_order + 1] = h.hash
     active_hashes[h.hash] = true
+    if not session.slots[h.hash] then
+      changed_indices[#changed_indices + 1] = i
+    end
   end
   session.order = new_order
 
-  -- 4) reconcile_session: two-pass slot pruning
   local stale_hashes = {}
   for h in pairs(session.slots) do
     if not active_hashes[h] then
@@ -683,6 +725,7 @@ local function reconcile_session(session)
   for _, h in ipairs(stale_hashes) do
     local slot = session.slots[h]
     cancel_slot_job(slot)
+    remove_from_term_index(session, h)
     session.slots[h] = nil
   end
 
@@ -695,8 +738,13 @@ local function reconcile_session(session)
   for _, h in ipairs(hunks) do
     local existing = session.slots[h.hash]
     if not existing then
+      update_term_index(session, h, nil)
       start_hunk_stream(session, h, ledger)
     end
+  end
+
+  if #changed_indices > 0 then
+    check_affected_hunks(session, hunks, changed_indices, ledger)
   end
 
   render_right_pane(session)
@@ -722,11 +770,46 @@ local function save_right_pane(session)
   end)
 end
 
+local function remove_from_term_index(session, hash)
+  local keys = session.hunk_keys[hash]
+  if not keys then
+    return
+  end
+  for key in pairs(keys) do
+    local bucket = session.term_index[key]
+    if bucket then
+      bucket[hash] = nil
+    end
+  end
+  session.hunk_keys[hash] = nil
+end
+
+local function update_term_index(session, hunk, slot)
+  remove_from_term_index(session, hunk.hash)
+  local keys = session.mode.extract_keys(hunk, slot)
+  session.hunk_keys[hunk.hash] = keys
+  for key in pairs(keys) do
+    if not session.term_index[key] then
+      session.term_index[key] = {}
+    end
+    session.term_index[key][hunk.hash] = true
+  end
+end
+
+local function cancel_invalidation_job(session)
+  local jid = session.invalidation_job_id
+  if jid then
+    pcall(vim.fn.jobstop, jid)
+    session.invalidation_job_id = nil
+  end
+end
+
 local function close_session(session)
   if session.closed then
     return
   end
   session.closed = true
+  cancel_invalidation_job(session)
   for _, tname in ipairs({ "timer", "render_timer" }) do
     if session[tname] then
       pcall(function()
@@ -740,8 +823,6 @@ local function close_session(session)
     cancel_slot_job(slot)
   end
 end
-
-M._close_session = close_session
 
 function M.open(args_str)
   local raw = vim.trim(args_str or "")
@@ -836,5 +917,14 @@ if vim.fn.maparg("<leader>av", "n") == "" then
     desc = "Open Crapsh Vibe Editor",
   })
 end
+
+M._make_session = make_session
+M._parse_outline = parse_outline
+M._build_ledger = build_ledger
+M._render_right_pane = render_right_pane
+M._start_hunk_stream = start_hunk_stream
+M._cancel_slot_job = cancel_slot_job
+M._close_session = close_session
+M._extract_terms = extract_terms
 
 return M
